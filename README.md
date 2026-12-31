@@ -1,6 +1,10 @@
 # MiniGraph
 
-A small graph-based agent orchestration engine. Python 3.10+, no dependencies.
+A small graph-based agent orchestration engine. Python 3.10+.
 
+    pip install -r requirements.txt
     python -m unittest discover -s tests -t .
     python -m examples.draft_review
+    python -m examples.research_agent   # needs GEMINI_API_KEY
+
+Set GEMINI_MODEL to use a different model.
