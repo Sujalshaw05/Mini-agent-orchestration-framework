@@ -1,9 +1,12 @@
 """Core engine: a directed graph of functions that share a typed state."""
 from __future__ import annotations
 
+import time
 from copy import deepcopy
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, Callable, Generic, Hashable, Mapping, TypeVar
+
+from .checkpoint import SQLiteSaver, decode
 
 S = TypeVar("S")
 Node = Callable[[S], Mapping[str, Any] | None]
@@ -56,7 +59,13 @@ class Graph(Generic[S]):
             raise GraphError(f"{source!r} already has an outgoing edge")
         self._edges[source] = edge
 
-    def compile(self, max_steps: int = 25) -> CompiledGraph[S]:
+    def compile(
+        self,
+        max_steps: int = 25,
+        checkpointer: SQLiteSaver | None = None,
+        retries: int = 0,
+        retry_on: tuple[type[Exception], ...] = (ConnectionError, TimeoutError),
+    ) -> CompiledGraph[S]:
         """Check the wiring now, so mistakes fail before any node runs."""
         if self._entry not in self._nodes:
             raise GraphError("entry node is missing or unknown")
@@ -72,7 +81,8 @@ class Graph(Generic[S]):
                 if target != END and target not in self._nodes:
                     raise GraphError(f"edge to unknown node {target!r}")
         return CompiledGraph(
-            self.state_type, dict(self._nodes), dict(self._edges), self._entry, max_steps
+            self.state_type, dict(self._nodes), dict(self._edges), self._entry,
+            max_steps, checkpointer, retries, retry_on,
         )
 
 
@@ -83,18 +93,49 @@ class CompiledGraph(Generic[S]):
     edges: dict[str, str | _Branch]
     entry: str
     max_steps: int
+    checkpointer: SQLiteSaver | None = None
+    retries: int = 0
+    retry_on: tuple[type[Exception], ...] = (ConnectionError, TimeoutError)
 
-    def run(self, state: S) -> S:
+    def run(self, state: S, run_id: str | None = None) -> S:
+        if (run_id is None) != (self.checkpointer is None):
+            raise GraphError("a checkpointer and a run_id must be used together")
         state = deepcopy(state)  # never mutate the caller's object
-        current = self.entry
-        for _ in range(self.max_steps):
-            # Nodes get a copy, so changes only happen through returned updates.
-            updates = self.nodes[current](deepcopy(state))
-            state = self._merge(state, updates, current)
+        if self.checkpointer:
+            if self.checkpointer.latest(run_id):
+                raise GraphError(f"run {run_id!r} exists: use resume()")
+            self.checkpointer.save(run_id, 0, self.entry, state)
+        return self._loop(state, self.entry, 0, run_id)
+
+    def resume(self, run_id: str) -> S:
+        saved = self.checkpointer.latest(run_id) if self.checkpointer else None
+        if saved is None:
+            raise GraphError(f"nothing saved for run {run_id!r}")
+        state = decode(self.state_type, saved.data)
+        return self._loop(state, saved.next_node, saved.step, run_id)
+
+    def _loop(self, state: S, current: str, step: int, run_id: str | None) -> S:
+        while current != END:
+            if step >= self.max_steps:
+                raise StepLimitError(f"no END after {self.max_steps} steps")
+            if current not in self.nodes:
+                raise GraphError(f"saved run points to unknown node {current!r}")
+            state = self._merge(state, self._call(current, state), current)
             current = self._next(current, state)
-            if current == END:
-                return state
-        raise StepLimitError(f"no END after {self.max_steps} steps")
+            step += 1
+            if self.checkpointer:
+                self.checkpointer.save(run_id, step, current, state)
+        return state
+
+    def _call(self, name: str, state: S) -> Mapping[str, Any] | None:
+        for attempt in range(self.retries + 1):
+            try:
+                # Nodes get a copy, so changes only happen through returned updates.
+                return self.nodes[name](deepcopy(state))
+            except self.retry_on:
+                if attempt == self.retries:
+                    raise
+                time.sleep(2**attempt)  # 1s, 2s, 4s...
 
     def _merge(self, state: S, updates: Mapping[str, Any] | None, node: str) -> S:
         if updates is None:

@@ -4,8 +4,6 @@ from minigraph.gemini import GeminiLLM
 from minigraph.llm import Message
 from minigraph.tools import tool
 
-from dotenv import load_dotenv
-load_dotenv()
 NOTES = {
     "checkpointing": "Saving state after each step lets a failed run resume.",
     "idempotency": "An idempotent action is safe to repeat.",

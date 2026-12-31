@@ -14,7 +14,8 @@ class AgentState:
     messages: list[Message] = field(default_factory=list)
 
 
-def build_agent(llm: LLM, tools: Sequence[Tool], max_steps: int = 20) -> CompiledGraph[AgentState]:
+def build_agent(llm: LLM, tools: Sequence[Tool], max_steps: int = 20,
+                **options) -> CompiledGraph[AgentState]:
     registry = {t.name: t for t in tools}
     if len(registry) != len(tools):
         raise ValueError("tool names must be unique")
@@ -42,4 +43,4 @@ def build_agent(llm: LLM, tools: Sequence[Tool], max_steps: int = 20) -> Compile
     graph.add_conditional_edge(
         "think", lambda s: bool(s.messages[-1].tool_calls), {True: "act", False: END})
     graph.add_edge("act", "think")
-    return graph.compile(max_steps=max_steps)
+    return graph.compile(max_steps=max_steps, **options)
